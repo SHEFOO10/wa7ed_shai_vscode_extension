@@ -1,0 +1,103 @@
+{
+  "name": "wa7ed-shai",
+  "displayName": "wa7ed shai",
+  "description": "a quick reminder to drink tea every 30 min",
+  "version": "1.0.1",
+  "engines": {
+    "vscode": "^1.60.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "publisher": "SherifHamdy",
+  "icon": "assets/icon.jpg",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "shai-reminder.playNow",
+        "title": "Shai Reminder: Play Sound Now"
+      },
+      {
+        "command": "shai-reminder.menu",
+        "title": "Shai Reminder: Menu (play / pause / settings)"
+      },
+      {
+        "command": "shai-reminder.openSettings",
+        "title": "Shai Reminder: Open Settings"
+      },
+      {
+        "command": "shai-reminder.setInterval",
+        "title": "Shai Reminder: Set Reminder Interval"
+      },
+      {
+        "command": "shai-reminder.chooseCustomSound",
+        "title": "Shai Reminder: Choose Custom Sound"
+      }
+    ],
+    "configuration": {
+      "title": "Shai Reminder",
+      "properties": {
+        "shaiReminder.intervalMinutes": {
+          "type": "number",
+          "default": 30,
+          "minimum": 30,
+          "maximum": 240,
+          "description": "Interval in minutes between tea reminders"
+        },
+        "shaiReminder.showNotifications": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show notification message when playing the reminder sound"
+        },
+        "shaiReminder.customSoundPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to a custom sound file (.wav or .mp3). Leave empty to use the default sound."
+        },
+        "shaiReminder.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Turn the tea reminder on or off. Turning it off stops the timer and the countdown in the status bar."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "pnpm run package",
+    "compile": "pnpm run check-types && pnpm run lint && node esbuild.js",
+    "watch": "npm-run-all -p watch:*",
+    "watch:esbuild": "node esbuild.js --watch",
+    "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
+    "package": "pnpm run check-types && pnpm run lint && node esbuild.js --production",
+    "compile-tests": "tsc -p . --outDir out",
+    "watch-tests": "tsc -p . -w --outDir out",
+    "pretest": "pnpm run compile-tests && pnpm run compile && pnpm run lint",
+    "check-types": "tsc --noEmit",
+    "lint": "eslint src",
+    "test": "vscode-test"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "22.x",
+    "@types/vscode": ">=1.50.0",
+    "@vscode/test-cli": "^0.0.12",
+    "@vscode/test-electron": "^2.5.2",
+    "esbuild": "^0.27.0",
+    "eslint": "^9.39.1",
+    "npm-run-all": "^4.1.5",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.46.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SHEFOO10/wa7ed_shai_vscode_extension"
+  },
+  "dependencies": {},
+  "extensionKind": [
+    "ui"
+  ]
+}
