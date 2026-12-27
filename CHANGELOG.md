@@ -4,7 +4,7 @@ All notable changes to the "wa7ed-shai" extension will be documented in this fil
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
-## [1.0.1] - 2026-12-27
+## [1.0.2] - 2026-12-27
 
 ### Fixed
 
