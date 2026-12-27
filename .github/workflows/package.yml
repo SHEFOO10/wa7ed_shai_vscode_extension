@@ -1,0 +1,40 @@
+name: Package VSIX
+
+# Builds a .vsix on every tag push (v*) and on manual dispatch.
+# Publishing to the Marketplace / Open VSX is deliberately NOT automated: it is a manual, owner-approved step.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check, lint and bundle
+        run: pnpm run package
+
+      - name: Package the extension
+        run: npx --yes @vscode/vsce package --no-dependencies --out "wa7ed-shai-${GITHUB_REF_NAME}.vsix"
+
+      - name: Upload the VSIX
+        uses: actions/upload-artifact@v4
+        with:
+          name: wa7ed-shai-vsix
+          path: '*.vsix'
+          if-no-files-found: error

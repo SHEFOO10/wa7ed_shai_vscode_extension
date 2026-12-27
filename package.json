@@ -4,7 +4,7 @@
   "description": "a quick reminder to drink tea every 30 min",
   "version": "1.0.1",
   "engines": {
-    "vscode": ">=1.50.0"
+    "vscode": "^1.60.0"
   },
   "categories": [
     "Other"
@@ -20,6 +20,10 @@
       {
         "command": "shai-reminder.playNow",
         "title": "Shai Reminder: Play Sound Now"
+      },
+      {
+        "command": "shai-reminder.menu",
+        "title": "Shai Reminder: Menu (play / pause / settings)"
       },
       {
         "command": "shai-reminder.openSettings",
@@ -53,6 +57,11 @@
           "type": "string",
           "default": "",
           "description": "Path to a custom sound file (.wav or .mp3). Leave empty to use the default sound."
+        },
+        "shaiReminder.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Turn the tea reminder on or off. Turning it off stops the timer and the countdown in the status bar."
         }
       }
     }
@@ -87,5 +96,8 @@
     "type": "git",
     "url": "https://github.com/SHEFOO10/wa7ed_shai_vscode_extension"
   },
-  "dependencies": { }
+  "dependencies": {},
+  "extensionKind": [
+    "ui"
+  ]
 }

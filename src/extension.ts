@@ -1,147 +1,436 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { exec } from 'child_process';
+import * as fs from 'fs';
+import { execFile } from 'child_process';
 
-let shaiInterval: NodeJS.Timeout | undefined;
+const LAST_FIRE_KEY = 'shaiReminder.lastFireAt';
+const SNOOZE_MINUTES = 10;
+const HOUR_MS = 60 * 60 * 1000;
+
+let timer: NodeJS.Timeout | undefined;
+let ticker: NodeJS.Timeout | undefined;
+let nextAt: number | undefined;
+let pausedUntil = 0;
+let statusBar: vscode.StatusBarItem | undefined;
+let output: vscode.OutputChannel | undefined;
 
 export function activate(context: vscode.ExtensionContext) {
-    console.log('Shai Reminder is active!');
+    output = vscode.window.createOutputChannel('Shai Reminder');
+    context.subscriptions.push(output);
 
-    // ====== Read user settings ======
-    const getConfig = () => vscode.workspace.getConfiguration("shaiReminder");
+    const getConfig = () => vscode.workspace.getConfiguration('shaiReminder');
+    const intervalMs = () => {
+        const minutes = getConfig().get<number>('intervalMinutes') ?? 30;
+        return Math.max(1, minutes) * 60 * 1000;
+    };
+    const isEnabled = () => getConfig().get<boolean>('enabled') ?? true;
 
-    // Get sound path (custom or default)
+    const defaultSoundFile = () => path.join(context.extensionPath, 'assets', 'wa7ed_shai.wav');
+
     const getSoundFile = () => {
-        const cfg = getConfig();
-        const custom = cfg.get<string>("customSoundPath");
-
-        if (custom && custom.trim() !== "")
-            {return custom;}
-
-        return path.join(context.extensionPath, "assets", "wa7ed_shai.wav");
+        const custom = (getConfig().get<string>('customSoundPath') ?? '').trim();
+        if (custom === '') {
+            return defaultSoundFile();
+        }
+        if (!fs.existsSync(custom)) {
+            vscode.window.showWarningMessage(
+                `Shai Reminder: the custom sound "${custom}" does not exist, using the default sound instead.`,
+            );
+            return defaultSoundFile();
+        }
+        return custom;
     };
 
-    // ====== Play Sound Function ======
-    const playShaiSound = () => {
+    // ====== Sound ======
+    const quoteForPowerShell = (p: string) => p.replace(/'/g, "''");
+
+    const playSound = async () => {
         const sound = getSoundFile();
-        const platform = process.platform;
-
-        const quote = (p: string) => {
-            if (platform === "win32") {return p.replace(/'/g, "''");}
-            return `"${p.replace(/"/g, '\\"')}"`;
-        };
-        const qp = quote(sound);
-
-        if (platform === "win32") {
-            const cmd = `powershell -NoProfile -Command "& { (New-Object System.Media.SoundPlayer '${qp}').PlaySync() }"`;
-            exec(cmd);
+        if (!fs.existsSync(sound)) {
+            vscode.window.showWarningMessage(`Shai Reminder: the sound file was not found: ${sound}`);
             return;
         }
 
-        const cmds = platform === "darwin"
-            ? [`afplay ${qp}`]
-            : [
-                `paplay ${qp}`,
-                `aplay ${qp}`,
-                `play ${qp}`,
-                `ffplay -nodisp -autoexit ${qp}`
-            ];
+        const isMp3 = path.extname(sound).toLowerCase() === '.mp3';
 
-        const tryPlay = (i: number) => {
-            if (i >= cmds.length) {return;}
-            exec(cmds[i], err => {
-                if (err) {tryPlay(i + 1);}
+        if (process.platform === 'win32') {
+            // System.Media.SoundPlayer only handles .wav, so use the WPF MediaPlayer for both.
+            const script = [
+                "$ErrorActionPreference = 'Stop'",
+                'Add-Type -AssemblyName PresentationCore',
+                '$player = New-Object System.Windows.Media.MediaPlayer',
+                `$player.Open([uri]::new('${quoteForPowerShell(sound)}'))`,
+                '$player.Play()',
+                '$waited = 0',
+                'while (-not $player.NaturalDuration.HasTimeSpan -and $waited -lt 3000) { Start-Sleep -Milliseconds 100; $waited += 100 }',
+                'if ($player.NaturalDuration.HasTimeSpan) { $ms = [int]$player.NaturalDuration.TimeSpan.TotalMilliseconds } else { $ms = 4000 }',
+                'if ($ms -lt 500) { $ms = 4000 }',
+                'if ($ms -gt 15000) { $ms = 15000 }',
+                'Start-Sleep -Milliseconds $ms',
+                '$player.Stop()',
+                '$player.Close()',
+            ].join('; ');
+
+            try {
+                await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script]);
+            } catch (err) {
+                warnPlayFailed(sound, err);
+            }
+            return;
+        }
+
+        const candidates: Array<[string, string[]]> = [];
+        if (process.platform === 'darwin') {
+            candidates.push(['afplay', [sound]]);
+        } else {
+            if (isMp3) {
+                candidates.push(['ffplay', ['-nodisp', '-autoexit', '-loglevel', 'error', sound]]);
+                candidates.push(['mpv', ['--no-video', '--really-quiet', sound]]);
+                candidates.push(['mpg123', ['-q', sound]]);
+                candidates.push(['play', ['-q', sound]]);
+            } else {
+                candidates.push(['paplay', [sound]]);
+                candidates.push(['aplay', ['-q', sound]]);
+                candidates.push(['ffplay', ['-nodisp', '-autoexit', '-loglevel', 'error', sound]]);
+                candidates.push(['play', ['-q', sound]]);
+            }
+        }
+
+        const failures: string[] = [];
+        for (const [cmd, args] of candidates) {
+            try {
+                const stderr = await run(cmd, args);
+                // ffplay exits 0 even when it could not decode the file, so its error output is the signal
+                if (cmd === 'ffplay' && stderr.trim() !== '') {
+                    failures.push(`ffplay: ${stderr.trim().split('\n')[0]}`);
+                    continue;
+                }
+                return;
+            } catch (err) {
+                failures.push(describeError(err));
+            }
+        }
+        warnPlayFailed(sound, failures.join(' | '));
+    };
+
+    const run = (cmd: string, args: string[]) =>
+        new Promise<string>((resolve, reject) => {
+            execFile(cmd, args, { windowsHide: true, timeout: 20000 }, (err, _stdout, stderr) => {
+                if (err) {
+                    reject(err);
+                } else {
+                    resolve(String(stderr ?? ''));
+                }
             });
-        };
+        });
 
-        tryPlay(0);
+    const describeError = (err: unknown) => {
+        if (err && typeof err === 'object' && 'message' in err) {
+            return String((err as { message: unknown }).message).split('\n')[0];
+        }
+        return String(err);
     };
 
-    // ====== Timer Function ======
-    const startTimer = () => {
-        const cfg = getConfig();
-        const minutes = cfg.get<number>("intervalMinutes") ?? 30;
-        const showMsg = cfg.get<boolean>("showNotifications");
-
-        if (shaiInterval) {clearInterval(shaiInterval);}
-
-        shaiInterval = setInterval(() => {
-            if (showMsg)
-                {vscode.window.showInformationMessage(" قوم اعملك كوبايه شاي ☕");}
-
-            playShaiSound();
-        }, minutes * 60 * 1000);
+    const warnPlayFailed = (sound: string, detail: unknown) => {
+        const message = `Shai Reminder could not play ${path.basename(sound)}: ${describeError(detail)}`;
+        output?.appendLine(message);
+        void vscode.window.showWarningMessage(message, 'Open Settings').then(pick => {
+            if (pick === 'Open Settings') {
+                void vscode.commands.executeCommand('workbench.action.openSettings', '@ext:SherifHamdy.wa7ed-shai');
+            }
+        });
     };
 
-    startTimer();
+    // ====== Timer ======
+    const clearTimer = () => {
+        if (timer) {
+            clearTimeout(timer);
+            timer = undefined;
+        }
+    };
 
-    // Restart timer on settings change
-    vscode.workspace.onDidChangeConfiguration(e => {
-        if (e.affectsConfiguration("shaiReminder"))
-            {startTimer();}
-    });
+    const scheduleNext = (delayMs: number) => {
+        clearTimer();
+        if (!isEnabled()) {
+            nextAt = undefined;
+            updateStatusBar();
+            return;
+        }
+        if (pausedUntil > Date.now()) {
+            nextAt = pausedUntil;
+            timer = setTimeout(onFire, pausedUntil - Date.now());
+            updateStatusBar();
+            return;
+        }
+        nextAt = Date.now() + delayMs;
+        timer = setTimeout(onFire, delayMs);
+        updateStatusBar();
+    };
+
+    const lockFilePath = () => path.join(context.globalStorageUri.fsPath, 'last-fire');
+
+    const claimFire = (): boolean => {
+        const now = Date.now();
+        const guard = Math.min(intervalMs(), 45 * 1000);
+
+        let lastOnDisk = 0;
+        try {
+            lastOnDisk = fs.statSync(lockFilePath()).mtimeMs;
+        } catch {
+            lastOnDisk = 0;
+        }
+        const lastInState = context.globalState.get<number>(LAST_FIRE_KEY) ?? 0;
+        const last = Math.max(lastOnDisk, lastInState);
+
+        if (now - last < guard) {
+            output?.appendLine('Another VS Code window already played the reminder; skipping this one.');
+            return false;
+        }
+
+        void context.globalState.update(LAST_FIRE_KEY, now);
+        try {
+            fs.mkdirSync(path.dirname(lockFilePath()), { recursive: true });
+            fs.writeFileSync(lockFilePath(), String(now));
+        } catch {
+            // the lock file is a backstop only, globalState already covers the common case
+        }
+        return true;
+    };
+
+    const onFire = () => {
+        timer = undefined;
+        if (!isEnabled()) {
+            nextAt = undefined;
+            updateStatusBar();
+            return;
+        }
+        if (pausedUntil > Date.now()) {
+            scheduleNext(intervalMs());
+            return;
+        }
+        if (!vscode.window.state.focused) {
+            output?.appendLine('Window is not focused, skipping this reminder.');
+            scheduleNext(intervalMs());
+            return;
+        }
+        if (!claimFire()) {
+            scheduleNext(intervalMs());
+            return;
+        }
+        void remind();
+        scheduleNext(intervalMs());
+    };
+
+    const remind = async () => {
+        void playSound();
+        if (!(getConfig().get<boolean>('showNotifications') ?? true)) {
+            return;
+        }
+        const snooze = 'أجّل ١٠ دقايق';
+        const off = 'بطّل لحد بكرة';
+        const pick = await vscode.window.showInformationMessage('قوم اعملك كوبايه شاي ☕', snooze, off);
+        if (pick === snooze) {
+            scheduleNext(SNOOZE_MINUTES * 60 * 1000);
+            vscode.window.setStatusBarMessage(`☕ تمام، هفكرك تاني بعد ${SNOOZE_MINUTES} دقايق`, 4000);
+        } else if (pick === off) {
+            pauseUntilTomorrow();
+        }
+    };
+
+    const pauseUntilTomorrow = () => {
+        // "until tomorrow" = the next 9:00 local time that is at least 6 hours away
+        const now = new Date();
+        const target = new Date(now);
+        target.setHours(9, 0, 0, 0);
+        if (target.getTime() - now.getTime() < 6 * HOUR_MS) {
+            target.setDate(target.getDate() + 1);
+        }
+        pausedUntil = target.getTime();
+        scheduleNext(intervalMs());
+        vscode.window.setStatusBarMessage('☕ تمام، مش هفكرك غير بكرة الصبح', 5000);
+    };
+
+    const resume = () => {
+        pausedUntil = 0;
+        scheduleNext(intervalMs());
+    };
+
+    // ====== Status bar ======
+    const formatRemaining = (ms: number) => {
+        const totalSeconds = Math.max(0, Math.round(ms / 1000));
+        const hours = Math.floor(totalSeconds / 3600);
+        const minutes = Math.floor((totalSeconds % 3600) / 60);
+        const seconds = totalSeconds % 60;
+        if (hours > 0) {
+            return `${hours}h ${minutes}m`;
+        }
+        if (minutes > 0) {
+            return `${minutes}m`;
+        }
+        return `${seconds}s`;
+    };
+
+    const updateStatusBar = () => {
+        if (!statusBar) {
+            return;
+        }
+        if (!isEnabled()) {
+            statusBar.text = '$(bell-slash) شاي';
+            statusBar.tooltip = 'Shai Reminder is turned off. Click to turn it back on.';
+            return;
+        }
+        if (pausedUntil > Date.now()) {
+            statusBar.text = `$(debug-pause) ${formatRemaining(pausedUntil - Date.now())}`;
+            statusBar.tooltip = 'Shai Reminder is paused. Click for options.';
+            return;
+        }
+        if (!nextAt) {
+            statusBar.text = '$(coffee) شاي';
+            statusBar.tooltip = 'Shai Reminder. Click for options.';
+            return;
+        }
+        statusBar.text = `$(coffee) ${formatRemaining(nextAt - Date.now())}`;
+        statusBar.tooltip = `Next shai in ${formatRemaining(nextAt - Date.now())}. Click for options.`;
+    };
+
+    statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+    statusBar.command = 'shai-reminder.menu';
+    statusBar.name = 'Shai Reminder';
+    statusBar.show();
+    updateStatusBar();
+
+    ticker = setInterval(updateStatusBar, 1000);
 
     // ====== Commands ======
-    const playNowCmd = vscode.commands.registerCommand("shai-reminder.playNow", () => {
-        vscode.window.showInformationMessage("يكلاني واحد شاي ☕");
-        playShaiSound();
+    const playNowCmd = vscode.commands.registerCommand('shai-reminder.playNow', () => {
+        vscode.window.showInformationMessage('يكلاني واحد شاي ☕');
+        void playSound();
     });
 
-    // Set interval command
-    const intervalCmd = vscode.commands.registerCommand("shai-reminder.setInterval", async () => {
-        const current = getConfig().get<number>("intervalMinutes") ?? 30;
+    const menuCmd = vscode.commands.registerCommand('shai-reminder.menu', async () => {
+        const items: Array<vscode.QuickPickItem & { run: () => void }> = [];
+
+        if (!isEnabled()) {
+            items.push({ label: '$(check) شغّل التذكير', description: 'turn reminders back on', run: () => void setEnabled(true) });
+        } else {
+            items.push({ label: '$(play) شرب شاي دلوقتي', description: 'play the sound now', run: () => {
+                vscode.window.showInformationMessage('يكلاني واحد شاي ☕');
+                void playSound();
+            } });
+            if (pausedUntil > Date.now()) {
+                items.push({ label: '$(watch) رجّع العدّاد', description: `resume now (paused for ${formatRemaining(pausedUntil - Date.now())})`, run: resume });
+            } else {
+                items.push({ label: '$(debug-pause) استنى ساعة', description: 'pause reminders for one hour', run: () => {
+                    pausedUntil = Date.now() + HOUR_MS;
+                    scheduleNext(intervalMs());
+                } });
+            }
+        }
+        items.push({ label: '$(gear) الإعدادات', description: 'open the extension settings', run: () => void vscode.commands.executeCommand('workbench.action.openSettings', '@ext:SherifHamdy.wa7ed-shai') });
+
+        const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Shai Reminder' });
+        pick?.run();
+    });
+
+    const setEnabled = async (value: boolean) => {
+        await getConfig().update('enabled', value, vscode.ConfigurationTarget.Global);
+        if (value) {
+            resume();
+        }
+    };
+
+    const intervalCmd = vscode.commands.registerCommand('shai-reminder.setInterval', async () => {
+        const current = getConfig().get<number>('intervalMinutes') ?? 30;
         const input = await vscode.window.showInputBox({
-            prompt: "Enter reminder interval in minutes",
+            prompt: 'Enter reminder interval in minutes',
             value: current.toString(),
             validateInput: (value) => {
-                const num = parseInt(value);
-                if (isNaN(num) || num < 30 || num > (4 * 60)) {
-                    return "معاك من 30 دقيقة لحد 240 دقيقة (4 ساعات)";
+                const num = parseInt(value, 10);
+                if (isNaN(num) || num < 30 || num > 4 * 60) {
+                    return 'معاك من 30 دقيقة لحد 240 دقيقة (4 ساعات)';
                 }
                 return null;
-            }
+            },
         });
 
         if (input) {
-            const minutes = parseInt(input);
-            await getConfig().update("intervalMinutes", minutes, vscode.ConfigurationTarget.Global);
+            const minutes = parseInt(input, 10);
+            await getConfig().update('intervalMinutes', minutes, vscode.ConfigurationTarget.Global);
             vscode.window.showInformationMessage(` كل ${minutes} دقيقة هيفكرك تشرب شاي ☕`);
         }
     });
 
-     const settingsCmd = vscode.commands.registerCommand("shai-reminder.openSettings", async () => {
+    const settingsCmd = vscode.commands.registerCommand('shai-reminder.openSettings', async () => {
         await vscode.commands.executeCommand('workbench.action.openSettings', '@ext:SherifHamdy.wa7ed-shai');
     });
 
-    // Choose custom sound command
-    const customSoundCmd = vscode.commands.registerCommand("shai-reminder.chooseCustomSound", async () => {
+    const customSoundCmd = vscode.commands.registerCommand('shai-reminder.chooseCustomSound', async () => {
         const uri = await vscode.window.showOpenDialog({
             canSelectMany: false,
-            openLabel: "Choose Custom Sound",
+            openLabel: 'Choose Custom Sound',
             filters: {
-                "Audio Files": ["wav", "mp3"]
-            }
+                'Audio Files': ['wav', 'mp3'],
+            },
         });
 
         if (uri && uri[0]) {
-            const cfg = getConfig();
-            cfg.update("customSoundPath", uri[0].fsPath, vscode.ConfigurationTarget.Global);
-            vscode.window.showInformationMessage(" اسمع الصوت جديد هيفكرك دلوقتي");
-            playShaiSound();
+            await getConfig().update('customSoundPath', uri[0].fsPath, vscode.ConfigurationTarget.Global);
+            vscode.window.showInformationMessage(' اسمع الصوت جديد هيفكرك دلوقتي');
+            void playSound();
         }
     });
 
-    // ====== Status Bar Button ======
-    const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-    statusBarItem.text = "☕ شاي";
-    statusBarItem.tooltip = "Play Shai Reminder Now";
-    statusBarItem.command = "shai-reminder.playNow";
-    statusBarItem.show();
+    // ====== Wiring ======
+    context.subscriptions.push(
+        playNowCmd,
+        menuCmd,
+        intervalCmd,
+        settingsCmd,
+        customSoundCmd,
+        statusBar,
+        vscode.workspace.onDidChangeConfiguration(e => {
+            if (e.affectsConfiguration('shaiReminder.enabled') && !isEnabled()) {
+                clearTimer();
+                nextAt = undefined;
+                pausedUntil = 0;
+                updateStatusBar();
+                return;
+            }
+            if (e.affectsConfiguration('shaiReminder')) {
+                if (isEnabled()) {
+                    scheduleNext(intervalMs());
+                } else {
+                    updateStatusBar();
+                }
+            }
+        }),
+        vscode.window.onDidChangeWindowState(state => {
+            if (state.focused && isEnabled() && pausedUntil < Date.now()) {
+                // restart the countdown when the user comes back to the window
+                scheduleNext(intervalMs());
+            }
+        }),
+        { dispose: () => {
+            clearTimer();
+            if (ticker) {
+                clearInterval(ticker);
+            }
+        } },
+    );
 
-    context.subscriptions.push(playNowCmd, intervalCmd, settingsCmd, customSoundCmd, statusBarItem);
+    if (isEnabled()) {
+        scheduleNext(intervalMs());
+    }
 }
 
-// Cleanup
 export function deactivate() {
-    if (shaiInterval) {clearInterval(shaiInterval);}
+    if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+    }
+    if (ticker) {
+        clearInterval(ticker);
+        ticker = undefined;
+    }
+    nextAt = undefined;
 }
